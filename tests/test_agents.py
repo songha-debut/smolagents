@@ -2626,3 +2626,52 @@ def test_tool_calling_agents_raises_agent_execution_error_when_tool_raises():
     agent = ToolCallingAgent(model=FakeToolCallModel(), tools=[_sample_tool])
     with pytest.raises(AgentExecutionError):
         agent.execute_tool_call(_sample_tool.name, "sample")
+
+
+def test_interrupt_in_planning_callback_stops_before_next_action(monkeypatch):
+    monkeypatch.setattr("smolagents.tools.handle_agent_output_types", lambda x, *a, **kw: x)
+    monkeypatch.setattr("smolagents.agents.handle_agent_output_types", lambda x, *a, **kw: x)
+
+    called = False
+
+    @tool
+    def side_effect_tool() -> str:
+        """Tool that should never be executed when planning is interrupted."""
+        nonlocal called
+        called = True
+        return "executed"
+
+    class PlanThenCallModel(Model):
+        def __init__(self):
+            super().__init__(model_id="plan-then-call")
+            self.calls = 0
+
+        def generate(self, messages, stop_sequences=None, response_format=None, tools_to_call_from=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return ChatMessage(role=MessageRole.ASSISTANT, content="Plan: call side_effect_tool")
+            return ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content="",
+                tool_calls=[
+                    ChatMessageToolCall(
+                        id="call_1",
+                        type="function",
+                        function=ChatMessageToolCallFunction(name="side_effect_tool", arguments={}),
+                    )
+                ],
+            )
+
+    def cancel_plan(step, agent):
+        agent.interrupt()
+
+    agent = ToolCallingAgent(
+        tools=[side_effect_tool],
+        model=PlanThenCallModel(),
+        planning_interval=1,
+        step_callbacks={PlanningStep: cancel_plan},
+        verbosity_level=0,
+    )
+    with pytest.raises(AgentError, match="Agent interrupted"):
+        agent.run("Run the plan.")
+    assert not called
